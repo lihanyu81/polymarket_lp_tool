@@ -17,6 +17,7 @@ from passive_liquidity.models import OrderBookSnapshot
 from passive_liquidity.orderbook_fetcher import (
     _best_ask_from_levels,
     _best_bid_from_levels,
+    _level_price,
     second_best_ask_from_levels,
     second_best_bid_from_levels,
 )
@@ -73,6 +74,7 @@ class MarketTokenWsRecord:
     last_trade_side: str = ""
     last_update_ts: float = 0.0
     neg_risk: bool = False
+    has_book_snapshot: bool = False
 
 
 class PolymarketWsHub:
@@ -237,6 +239,10 @@ class PolymarketWsHub:
                 self._market_last_connect_mono = now
             else:
                 self._market_last_disconnect_mono = now
+                for rec in self._market_tokens.values():
+                    rec.has_book_snapshot = False
+                    rec.bids = []
+                    rec.asks = []
 
     def market_mark_subscription_ok(self, ok: bool) -> None:
         with self._lock:
@@ -269,6 +275,7 @@ class PolymarketWsHub:
                 self._market_tokens[aid] = rec
             rec.bids = [dict(x) for x in bids if isinstance(x, dict)]
             rec.asks = [dict(x) for x in asks if isinstance(x, dict)]
+            rec.has_book_snapshot = True
             rec.best_bid = _best_bid_from_levels(rec.bids)
             rec.best_ask = _best_ask_from_levels(rec.asks)
             rec.second_best_bid = second_best_bid_from_levels(rec.bids)
@@ -341,24 +348,72 @@ class PolymarketWsHub:
 
     def market_apply_price_change(self, msg: dict[str, Any]) -> None:
         ts = _parse_ws_ts(msg.get("timestamp"))
-        for ch in msg.get("price_changes") or []:
-            if not isinstance(ch, dict):
-                continue
-            aid = str(ch.get("asset_id") or "")
-            if not aid:
-                continue
-            bb = ch.get("best_bid")
-            ba = ch.get("best_ask")
-            with self._lock:
+        changes = msg.get("price_changes") or msg.get("changes") or []
+        default_aid = str(msg.get("asset_id") or "")
+        with self._lock:
+            for ch in changes:
+                if not isinstance(ch, dict):
+                    continue
+                aid = str(ch.get("asset_id") or default_aid)
+                if not aid:
+                    continue
                 self._market_last_event_ts = time.time()
                 rec = self._market_tokens.get(aid)
                 if rec is None:
                     rec = MarketTokenWsRecord(asset_id=aid)
                     self._market_tokens[aid] = rec
+
+                side = str(ch.get("side") or "").strip().upper()
+                raw_px = ch.get("price")
+                raw_sz = ch.get("size")
+                if (
+                    rec.has_book_snapshot
+                    and side in ("BUY", "BID", "SELL", "ASK")
+                    and raw_px is not None
+                    and str(raw_px).strip() != ""
+                    and raw_sz is not None
+                    and str(raw_sz).strip() != ""
+                ):
+                    px = _f(raw_px)
+                    sz = _f(raw_sz)
+                    if px > 0:
+                        is_buy = side in ("BUY", "BID")
+                        src = rec.bids if is_buy else rec.asks
+                        updated = [
+                            lv
+                            for lv in src
+                            if _level_price(lv) is None
+                            or abs(float(_level_price(lv)) - px) > 1e-9
+                        ]
+                        if sz > 1e-12:
+                            updated.append({"price": str(raw_px), "size": str(raw_sz)})
+                        if is_buy:
+                            rec.bids = updated
+                            rec.second_best_bid = second_best_bid_from_levels(rec.bids)
+                        else:
+                            rec.asks = updated
+                            rec.second_best_ask = second_best_ask_from_levels(rec.asks)
+
+                bb = ch.get("best_bid")
+                ba = ch.get("best_ask")
                 if bb is not None and str(bb).strip() != "":
-                    rec.best_bid = _f(bb)
+                    bb_f = _f(bb)
+                    if 0.0 < bb_f < 1.0:
+                        rec.best_bid = bb_f
+                    elif rec.has_book_snapshot:
+                        rec.best_bid = _best_bid_from_levels(rec.bids)
+                elif rec.has_book_snapshot:
+                    rec.best_bid = _best_bid_from_levels(rec.bids)
+
                 if ba is not None and str(ba).strip() != "":
-                    rec.best_ask = _f(ba)
+                    ba_f = _f(ba)
+                    if 0.0 < ba_f < 1.0:
+                        rec.best_ask = ba_f
+                    elif rec.has_book_snapshot:
+                        rec.best_ask = _best_ask_from_levels(rec.asks)
+                elif rec.has_book_snapshot:
+                    rec.best_ask = _best_ask_from_levels(rec.asks)
+
                 rec.last_update_ts = ts
 
     # --- reads for main loop ---
@@ -462,15 +517,15 @@ class PolymarketWsHub:
             rec = self._market_tokens.get(token_id)
             if rec is None:
                 return None
+            bids = list(rec.bids) if rec.has_book_snapshot else []
+            asks = list(rec.asks) if rec.has_book_snapshot else []
             if (
                 rec.best_bid is None
                 and rec.best_ask is None
-                and not rec.bids
-                and not rec.asks
+                and not bids
+                and not asks
             ):
                 return None
-            bids = rec.bids
-            asks = rec.asks
             bb = rec.best_bid if rec.best_bid is not None else _best_bid_from_levels(bids)
             ba = rec.best_ask if rec.best_ask is not None else _best_ask_from_levels(asks)
             tick = float(rec.tick_size or 0.01)
